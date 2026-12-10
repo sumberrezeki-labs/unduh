@@ -26,10 +26,16 @@ import time
 import wave
 from pathlib import Path
 
-from .inti import KesalahanUnduh
+from .inti import KesalahanUnduh, angka_aman
 
 MODEL_BAWAAN = "small"
 BANTALAN_DETIK = 30.0
+# Audit U9: segmen dibatasi 10 menit; WAV segmen dimuat utuh ke
+# memori untuk transkrip, rentang raksasa = disk + OOM.
+MAKS_DURASI_SEGMEN_DETIK = 600.0
+# Audit U4: semua subprocess ffmpeg/ffprobe berbatas waktu.
+TIMEOUT_FFMPEG_DETIK = 1800
+TIMEOUT_FFPROBE_DETIK = 60
 
 # Gaya subtitle bakar standar kita: font tebal putih, outline hitam,
 # bawah-tengah, margin cukup di atas tepi bawah bingkai vertikal.
@@ -89,6 +95,14 @@ def validasi_rentang(mulai: float, sampai: float) -> None:
         raise KesalahanUnduh(
             f"Rentang tidak valid: --sampai ({sampai:.2f} dtk) harus "
             f"lebih besar dari --mulai ({mulai:.2f} dtk).",
+            kode_keluar=2,
+            kategori="rentang",
+        )
+    if sampai - mulai > MAKS_DURASI_SEGMEN_DETIK:
+        raise KesalahanUnduh(
+            f"Segmen terlalu panjang ({sampai - mulai:.0f} detik, batas "
+            f"{MAKS_DURASI_SEGMEN_DETIK:.0f} detik). Potong dalam "
+            "beberapa segmen yang lebih pendek.",
             kode_keluar=2,
             kategori="rentang",
         )
@@ -156,7 +170,10 @@ def kue_rapi(kue: list[dict]) -> list[dict]:
 
 def _larikan_path_filter(path) -> str:
     """Larikan path berkas untuk dipakai di dalam filtergraph ffmpeg."""
-    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    hasil = str(path).replace("\\", "\\\\")
+    for karakter in (":", "'", ",", ";", "[", "]"):
+        hasil = hasil.replace(karakter, "\\" + karakter)
+    return hasil
 
 
 def bangun_filter_video(path_srt) -> str:
@@ -236,22 +253,55 @@ def bangun_perintah_ffprobe(berkas) -> list[str]:
 
 def ringkasan_probe(data: dict) -> dict:
     """Ringkas keluaran JSON ffprobe menjadi resolusi/durasi/ukuran."""
-    fmt = data.get("format") or {}
+    if not isinstance(data, dict):
+        data = {}
+    fmt = data.get("format")
+    if not isinstance(fmt, dict):
+        fmt = {}
     resolusi = "-"
-    for s in data.get("streams") or []:
-        if s.get("codec_type") == "video" and s.get("width"):
-            resolusi = f"{s['width']}x{s['height']}"
+    streams = data.get("streams")
+    for s in streams if isinstance(streams, list) else []:
+        if not isinstance(s, dict) or s.get("codec_type") != "video":
+            continue
+        lebar, tinggi = angka_aman(s.get("width")), angka_aman(s.get("height"))
+        if lebar and tinggi:
+            resolusi = f"{int(lebar)}x{int(tinggi)}"
             break
-    durasi = fmt.get("duration")
-    ukuran = fmt.get("size")
+    durasi = angka_aman(fmt.get("duration"))
+    ukuran = angka_aman(fmt.get("size"))
     return {
         "resolusi": resolusi,
-        "durasi_detik": float(durasi) if durasi is not None else None,
+        "durasi_detik": durasi,
         "ukuran_byte": int(ukuran) if ukuran is not None else None,
     }
 
 
 # ---------------------------------------------------------- Transkrip
+
+
+def jalankan_ffmpeg(perintah: list[str], timeout: int = TIMEOUT_FFMPEG_DETIK):
+    """Jalankan ffmpeg/ffprobe berbatas waktu (audit U4).
+
+    Timeout/alat hilang menjadi KesalahanUnduh rapi, bukan gantung
+    tanpa batas atau traceback.
+    """
+    try:
+        return subprocess.run(
+            perintah, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except FileNotFoundError:
+        raise KesalahanUnduh(
+            f"{perintah[0]} tidak ditemukan. Pasang ffmpeg dulu.",
+            kode_keluar=2,
+            kategori="alat-hilang",
+        )
+    except subprocess.TimeoutExpired:
+        raise KesalahanUnduh(
+            f"{perintah[0]} terlalu lama berjalan dan dihentikan "
+            f"(batas {timeout} detik).",
+            kode_keluar=7,
+            kategori="ffmpeg",
+        )
 
 
 def minta_whisper():
@@ -268,6 +318,26 @@ def minta_whisper():
     return WhisperModel
 
 
+_POLA_NAMA_MODEL = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
+def validasi_nama_model(nama: str) -> str:
+    """Nama model hanya pola aman (audit U11).
+
+    Menolak path/traversal/repo arbitrer: folder lokal hanya lewat
+    UNDUH_FOLDER_MODEL atau folder model-<nama> yang sah, dan nama
+    yang diteruskan ke WhisperModel tidak bisa berupa path.
+    """
+    if not isinstance(nama, str) or not _POLA_NAMA_MODEL.match(nama) or ".." in nama:
+        raise KesalahanUnduh(
+            f"Nama model '{nama}' tidak valid. Pakai nama model dikenal "
+            "seperti tiny, base, small, medium, atau large-v3.",
+            kode_keluar=2,
+            kategori="model",
+        )
+    return nama
+
+
 def cari_folder_model(nama: str) -> Path | None:
     """Cari folder model lokal untuk nama model tertentu.
 
@@ -275,6 +345,7 @@ def cari_folder_model(nama: str) -> Path | None:
     ./model-<nama> di folder kerja. Folder dianggap sah bila berisi
     model.bin.
     """
+    validasi_nama_model(nama)
     kandidat: list[Path] = []
     env = os.environ.get("UNDUH_FOLDER_MODEL")
     if env:
@@ -315,6 +386,7 @@ def transkrip_segmen(
 
     Mengembalikan (kue bertanda waktu ABSOLUT, detik proses transkrip).
     """
+    validasi_nama_model(nama_model)
     WhisperModel = minta_whisper()
 
     awal_audio = max(0.0, mulai - BANTALAN_DETIK)
@@ -338,7 +410,7 @@ def transkrip_segmen(
         "pcm_s16le",
         str(wav),
     ]
-    proc = subprocess.run(perintah_audio, check=False, capture_output=True, text=True)
+    proc = jalankan_ffmpeg(perintah_audio)
     if proc.returncode != 0 or not wav.exists():
         raise KesalahanUnduh(
             "Gagal mengekstrak audio segmen dengan ffmpeg. "

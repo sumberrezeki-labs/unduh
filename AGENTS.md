@@ -13,7 +13,7 @@ Baca berkas ini sebelum mengubah apa pun.
 - `unduh/inti.py` — logika inti: sanitasi nama, pembersihan subtitle, susunan perintah yt-dlp, klasifikasi kesalahan.
 - `unduh/potong.py` — perintah `potong`: transkrip segmen → klip vertikal 1080×1920 blur-pad → subtitle bakar → loudnorm −14.
 - `unduh/cli.py` — perintah: `info`, `ambil`, `teks`, `potong`.
-- `tests/` — 61 tes unittest, semua **tanpa jaringan** (pengunduhan sungguhan tidak diuji di sini).
+- `tests/` — 84 tes unittest, semua **tanpa jaringan** (pengunduhan sungguhan tidak diuji di sini).
 
 ## Keputusan desain (jangan diubah tanpa persetujuan pemilik)
 
@@ -23,7 +23,7 @@ Baca berkas ini sebelum mengubah apa pun.
 ## Perintah penting
 
 ```bash
-python3 -m unittest discover -s tests -v   # 61 tes harus hijau
+python3 -m unittest discover -s tests -v   # 84 tes harus hijau
 ruff check unduh tests && ruff format --check unduh tests
 ```
 

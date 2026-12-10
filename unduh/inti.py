@@ -12,11 +12,13 @@ Bila platform menolak unduhan tamu, tool melaporkannya apa adanya.
 from __future__ import annotations
 
 import html
+import ipaddress
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 # Versi yt-dlp yang terbukti dipakai saat Unduh v0.1.0 dibangun & diuji.
 VERSI_YTDLP_TERUJI = "2026.11.23"
@@ -55,20 +57,77 @@ _POLA_URL = re.compile(r"^https?://[^\s]+$", re.IGNORECASE)
 
 
 def validasi_url(url: str) -> bool:
-    """True bila teks menyerupai URL http/https yang masuk akal."""
+    """True bila URL http/https publik yang aman diteruskan ke yt-dlp.
+
+    Menolak (audit Ember U3): kredensial di URL, localhost, dan host
+    berupa IP privat/loopback/link-local/reserved — jalur SSRF ke
+    layanan internal untuk tool yang dijalankan agen atas URL luar.
+    Batas jujur: nama host publik yang DNS-nya menunjuk IP privat
+    (DNS rebinding) tidak tertangkap di sini; validasi ini tidak
+    melakukan resolusi DNS.
+    """
     if not url:
         return False
     url = url.strip()
     if not _POLA_URL.match(url):
         return False
-    # Harus ada nama host dengan titik atau localhost.
-    host = url.split("://", 1)[1].split("/", 1)[0]
-    return "." in host or host.startswith("localhost")
+    try:
+        bagian = urlsplit(url)
+        host = bagian.hostname
+    except ValueError:
+        return False
+    if not host or bagian.username or bagian.password:
+        return False
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return ip.is_global
+    return "." in host
+
+
+def bersihkan_url(url: str) -> str:
+    """URL tanpa kredensial, aman disimpan ke meta.json (audit U3)."""
+    try:
+        bagian = urlsplit(url)
+    except ValueError:
+        return url
+    if not (bagian.username or bagian.password):
+        return url
+    host = bagian.hostname or ""
+    if ":" in host:  # IPv6
+        host = f"[{host}]"
+    if bagian.port:
+        host = f"{host}:{bagian.port}"
+    return urlunsplit((bagian.scheme, host, bagian.path, bagian.query, bagian.fragment))
+
+
+def angka_aman(nilai) -> float | None:
+    """float dari nilai numerik JSON; None untuk tipe lain (audit U5/U12)."""
+    if isinstance(nilai, bool) or nilai is None:
+        return None
+    if isinstance(nilai, (int, float)):
+        return float(nilai)
+    if isinstance(nilai, str):
+        try:
+            return float(nilai)
+        except ValueError:
+            return None
+    return None
 
 
 # ------------------------------------------------------- Nama berkas
 
 _KARAKTER_ILEGAL = '<>:"/\\|?*'
+_NAMA_CADANGAN_WINDOWS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
 
 def sanitasi_nama(teks: str, maks: int = 80) -> str:
@@ -91,7 +150,13 @@ def sanitasi_nama(teks: str, maks: int = 80) -> str:
     nama = re.sub(r"-{2,}", "-", nama).strip(" .")
     if len(nama) > maks:
         nama = nama[:maks].rstrip(" .")
-    return nama or "tanpa-judul"
+    if not nama:
+        return "tanpa-judul"
+    # Nama cadangan Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    # gagal dibuat jadi folder di Windows, juga dengan ekstensi.
+    if nama.split(".")[0].upper() in _NAMA_CADANGAN_WINDOWS:
+        nama += "_"
+    return nama
 
 
 def pastikan_di_dalam(dasar: Path, nama: str) -> Path:
@@ -105,6 +170,27 @@ def pastikan_di_dalam(dasar: Path, nama: str) -> Path:
             kategori="path",
         )
     return t
+
+
+MAKS_BYTE_TEKS = 10 * 1024 * 1024  # 10 MB, jauh di atas subtitle wajar
+
+
+def baca_teks_terbatas(path, maks_byte: int = MAKS_BYTE_TEKS) -> str:
+    """Baca berkas teks dengan batas ukuran (audit U6).
+
+    Subtitle/SRT dibaca utuh ke memori; berkas raksasa ditolak rapi
+    sebelum dibaca, bukan sesudah memori habis.
+    """
+    berkas = Path(path)
+    ukuran = berkas.stat().st_size
+    if ukuran > maks_byte:
+        raise KesalahanUnduh(
+            f"Berkas teks {berkas.name} terlalu besar "
+            f"({ukuran / 1_000_000:.1f} MB, batas {maks_byte / 1_000_000:.0f} MB).",
+            kode_keluar=2,
+            kategori="berkas",
+        )
+    return berkas.read_text(encoding="utf-8", errors="replace")
 
 
 # ---------------------------------------------------------- Subtitle
@@ -224,8 +310,13 @@ def bersihkan_transkrip(konten: str) -> str:
 def _kandidat(info: dict, bahasa: str) -> list[tuple[str, str]]:
     """Daftar (kode, sumber) untuk satu awalan bahasa, mis. 'id' -> id, id-ID."""
     hasil: list[tuple[str, str]] = []
+    if not isinstance(info, dict):
+        return hasil
     for sumber, kunci in (("manual", "subtitles"), ("otomatis", "automatic_captions")):
-        for kode in info.get(kunci) or {}:
+        daftar = info.get(kunci)
+        if not isinstance(daftar, dict):
+            continue
+        for kode in daftar:
             if kode == bahasa or kode.startswith(bahasa + "-"):
                 hasil.append((kode, sumber))
     return hasil
@@ -268,28 +359,67 @@ def bangun_perintah_info(url: str) -> list[str]:
         "--dump-single-json",
         "--skip-download",
         "--no-playlist",
+        "--",
         url,
     ]
 
 
-def bangun_perintah_ambil_video(url: str, maks: int, folder: Path) -> list[str]:
-    """Perintah mengunduh video mp4 dengan tinggi maksimal `maks` piksel."""
+MAKS_UKURAN_MB_BAWAAN = 2048
+
+
+def bangun_perintah_ambil_video(
+    url: str,
+    maks: int,
+    folder: Path,
+    maks_ukuran_mb: int = MAKS_UKURAN_MB_BAWAAN,
+) -> list[str]:
+    """Perintah mengunduh video mp4 dengan tinggi maksimal `maks` piksel.
+
+    Audit U1: ada batas ukuran berkas (--max-filesize, bawaan 2 GB;
+    0 = tanpa batas atas permintaan eksplisit operator), rantai format
+    TIDAK berakhir /best polos yang mengabaikan batas tinggi, dan
+    --no-overwrites agar berkas lama tidak ditimpa diam-diam.
+    """
+    if not isinstance(maks, int) or isinstance(maks, bool) or maks < 1:
+        raise KesalahanUnduh(
+            f"--maks harus bilangan bulat positif (diterima: {maks!r}).",
+            kode_keluar=2,
+            kategori="argumen",
+        )
+    if (
+        not isinstance(maks_ukuran_mb, int)
+        or isinstance(maks_ukuran_mb, bool)
+        or maks_ukuran_mb < 0
+    ):
+        raise KesalahanUnduh(
+            "--maks-ukuran harus bilangan bulat >= 0 MB "
+            f"(diterima: {maks_ukuran_mb!r}).",
+            kode_keluar=2,
+            kategori="argumen",
+        )
     fmt = (
         f"bestvideo[height<={maks}][ext=mp4]+bestaudio[ext=m4a]/"
         f"bestvideo[height<={maks}]+bestaudio/"
-        f"best[height<={maks}]/best"
+        f"best[height<={maks}]"
     )
-    return [
+    args = [
         cari_ytdlp(),
         "-f",
         fmt,
         "--merge-output-format",
         "mp4",
         "--no-playlist",
+        "--no-overwrites",
+    ]
+    if maks_ukuran_mb > 0:
+        args += ["--max-filesize", f"{maks_ukuran_mb}M"]
+    args += [
         "-o",
         str(Path(folder) / "video.%(ext)s"),
+        "--",
         url,
     ]
+    return args
 
 
 def bangun_perintah_subtitle(
@@ -312,6 +442,7 @@ def bangun_perintah_subtitle(
         "vtt/srt/best",
         "-o",
         str(Path(folder) / f"{nama_dasar}.%(ext)s"),
+        "--",
         url,
     ]
     return args
@@ -421,9 +552,10 @@ def klasifikasi_kesalahan(stderr: str) -> tuple[str, int, str]:
 
 def format_durasi(detik) -> str:
     """Format detik menjadi MM:SS atau HH:MM:SS; '-' bila tak diketahui."""
-    if detik is None:
+    angka = angka_aman(detik)
+    if angka is None:
         return "-"
-    detik = int(detik)
+    detik = int(angka)
     jam, sisa = divmod(detik, 3600)
     menit, detik2 = divmod(sisa, 60)
     if jam:

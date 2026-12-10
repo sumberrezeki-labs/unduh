@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import tempfile
 from datetime import datetime
@@ -30,20 +29,60 @@ def _ambil_info(url: str) -> dict:
         pesan, kode_keluar, kategori = inti.klasifikasi_kesalahan(err)
         raise KesalahanUnduh(pesan, kode_keluar, kategori)
     try:
-        return json.loads(out)
+        data = json.loads(out)
     except json.JSONDecodeError:
         raise KesalahanUnduh(
             "Gagal membaca metadata yang dikembalikan platform.",
             kode_keluar=1,
             kategori="umum",
         )
+    if not isinstance(data, dict):
+        raise KesalahanUnduh(
+            "Metadata yang dikembalikan platform bentuknya tidak dikenal.",
+            kode_keluar=1,
+            kategori="umum",
+        )
+    return data
+
+
+def _tulis_teks_aman(tujuan: Path, konten: str) -> None:
+    """Tulis teks menolak symlink tujuan (audit U2/U14)."""
+    if tujuan.is_symlink():
+        raise KesalahanUnduh(
+            f"Menolak menulis lewat symlink: {tujuan}",
+            kode_keluar=2,
+            kategori="path",
+        )
+    tujuan.write_text(konten, encoding="utf-8")
+
+
+_PENANDA_HASIL = ("meta.json", "transkrip.txt", "video.mp4")
 
 
 def _folder_hasil(keluaran: str, judul: str) -> Path:
+    """Folder hasil per judul; judul sama tidak menimpa hasil lama (U2).
+
+    Bila folder judul itu sudah berisi hasil unduhan sebelumnya,
+    pakai akhiran -2, -3, ... sampai ketemu folder kosong/baru.
+    """
     dasar = Path(keluaran)
-    folder = inti.pastikan_di_dalam(dasar, inti.sanitasi_nama(judul))
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+    nama = inti.sanitasi_nama(judul)
+    for nomor in range(1, 1000):
+        calon_nama = nama if nomor == 1 else f"{nama}-{nomor}"
+        folder = inti.pastikan_di_dalam(dasar, calon_nama)
+        if folder.is_symlink():
+            continue
+        if folder.exists() and any(
+            (folder / penanda).exists() for penanda in _PENANDA_HASIL
+        ):
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    raise KesalahanUnduh(
+        f"Terlalu banyak folder hasil berjudul '{nama}'.",
+        kode_keluar=2,
+        kategori="path",
+    )
 
 
 def _unduh_satu_subtitle(url: str, pilihan: dict, folder: Path) -> Path | None:
@@ -64,13 +103,19 @@ def perintah_info(args) -> int:
     info = _ambil_info(args.url)
     judul = info.get("title") or "(tanpa judul)"
     kanal = info.get("uploader") or info.get("channel") or "-"
-    durasi = info.get("duration")
-    format_list = info.get("formats") or []
-    tinggi = [f.get("height") for f in format_list if f.get("height")]
-    resolusi = f"{max(tinggi)}p" if tinggi else "-"
+    durasi = inti.angka_aman(info.get("duration"))
+    format_list = info.get("formats")
+    tinggi = [
+        t
+        for f in (format_list if isinstance(format_list, list) else [])
+        if isinstance(f, dict) and (t := inti.angka_aman(f.get("height")))
+    ]
+    resolusi = f"{int(max(tinggi))}p" if tinggi else "-"
 
-    manual = sorted((info.get("subtitles") or {}).keys())
-    otomatis = sorted((info.get("automatic_captions") or {}).keys())
+    subs = info.get("subtitles")
+    manual = sorted(subs.keys()) if isinstance(subs, dict) else []
+    auto = info.get("automatic_captions")
+    otomatis = sorted(auto.keys()) if isinstance(auto, dict) else []
 
     print(f"Judul            : {judul}")
     print(f"Kanal            : {kanal}")
@@ -100,7 +145,9 @@ def perintah_ambil(args) -> int:
     folder = _folder_hasil(args.keluaran, judul)
 
     kode, _out, err = inti.jalankan_ytdlp(
-        inti.bangun_perintah_ambil_video(args.url, args.maks, folder)
+        inti.bangun_perintah_ambil_video(
+            args.url, args.maks, folder, getattr(args, "maks_ukuran", 2048)
+        )
     )
     if kode != 0:
         pesan, kode_keluar, kategori = inti.klasifikasi_kesalahan(err)
@@ -108,7 +155,7 @@ def perintah_ambil(args) -> int:
 
     video = folder / "video.mp4"
     if not video.exists():
-        calon = sorted(folder.glob("video.*"))
+        calon = sorted(p for p in folder.glob("video.*") if p.suffix.lower() != ".part")
         if not calon:
             raise KesalahanUnduh(
                 "yt-dlp selesai tetapi berkas video tidak ditemukan.",
@@ -125,9 +172,9 @@ def perintah_ambil(args) -> int:
         mentah = _unduh_satu_subtitle(args.url, pilihan, folder)
         if mentah is None:
             continue
-        kue = inti.urai_kue(mentah.read_text(encoding="utf-8", errors="replace"))
+        kue = inti.urai_kue(inti.baca_teks_terbatas(mentah))
         tujuan = folder / f"sub.{bahasa}.srt"
-        tujuan.write_text(inti.kue_ke_srt(kue), encoding="utf-8")
+        _tulis_teks_aman(tujuan, inti.kue_ke_srt(kue))
         mentah.unlink()
         subtitle_meta[bahasa] = {
             "berkas": tujuan.name,
@@ -136,21 +183,25 @@ def perintah_ambil(args) -> int:
         }
 
     format_terpilih = None
-    for f in info.get("formats") or []:
+    format_list = info.get("formats")
+    for f in format_list if isinstance(format_list, list) else []:
+        if not isinstance(f, dict):
+            continue
+        tinggi_f = inti.angka_aman(f.get("height"))
         if (
-            f.get("height")
-            and f["height"] <= args.maks
-            and (format_terpilih is None or f["height"] > format_terpilih["tinggi"])
+            tinggi_f
+            and tinggi_f <= args.maks
+            and (format_terpilih is None or tinggi_f > format_terpilih["tinggi"])
         ):
             format_terpilih = {
                 "format_id": f.get("format_id"),
-                "tinggi": f["height"],
+                "tinggi": int(tinggi_f),
                 "ekstensi": f.get("ext"),
             }
 
     meta = {
         "judul": judul,
-        "url": args.url,
+        "url": inti.bersihkan_url(args.url),
         "kanal": info.get("uploader") or info.get("channel"),
         "durasi_detik": info.get("duration"),
         "tanggal_ambil": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -161,8 +212,8 @@ def perintah_ambil(args) -> int:
         "alat": f"Unduh {__version__}",
         "mesin": f"yt-dlp (versi teruji {inti.VERSI_YTDLP_TERUJI})",
     }
-    (folder / "meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    _tulis_teks_aman(
+        folder / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2)
     )
 
     print(f"Berhasil: {judul}")
@@ -197,7 +248,7 @@ def perintah_teks(args) -> int:
                 kode_keluar=1,
                 kategori="umum",
             )
-        konten = mentah.read_text(encoding="utf-8", errors="replace")
+        konten = inti.baca_teks_terbatas(mentah)
 
     bersih = inti.bersihkan_transkrip(konten)
     if not bersih:
@@ -220,7 +271,7 @@ def perintah_teks(args) -> int:
             "Catatan: subtitle Bahasa Indonesia tidak tersedia; "
             "memakai subtitle Inggris."
         )
-    tujuan.write_text(catatan + bersih + "\n", encoding="utf-8")
+    _tulis_teks_aman(tujuan, catatan + bersih + "\n")
 
     print(f"Transkrip tersimpan: {tujuan}")
     print(
@@ -256,12 +307,35 @@ def perintah_potong(args) -> int:
         else berkas.with_name(berkas.stem + "-klip.mp4")
     )
     berkas_srt_samping = keluaran.with_suffix(".srt")
+    # Audit U10/U14: jangan timpa sumber atau berkas lama diam-diam.
+    if keluaran.resolve() == berkas.resolve():
+        raise KesalahanUnduh(
+            "--keluaran tidak boleh sama dengan berkas sumber.",
+            kode_keluar=2,
+            kategori="path",
+        )
+    if keluaran.is_symlink() or berkas_srt_samping.is_symlink():
+        raise KesalahanUnduh(
+            "Menolak menulis lewat symlink keluaran/SRT samping.",
+            kode_keluar=2,
+            kategori="path",
+        )
+    if not getattr(args, "timpa", False):
+        for calon in (keluaran, berkas_srt_samping):
+            if calon.exists():
+                raise KesalahanUnduh(
+                    f"Berkas keluaran sudah ada: {calon}. "
+                    "Pilih nama lain atau pakai --timpa bila memang "
+                    "boleh ditimpa.",
+                    kode_keluar=2,
+                    kategori="path",
+                )
 
     with tempfile.TemporaryDirectory() as tmp:
         folder_tmp = Path(tmp)
         if args.srt:
             # SRT dari pengguna: diasumsikan SUDAH tergeser ke nol.
-            mentah = Path(args.srt).read_text(encoding="utf-8", errors="replace")
+            mentah = inti.baca_teks_terbatas(Path(args.srt))
             kue_geser = inti.urai_kue(mentah)
             print(
                 f"Memakai SRT sendiri: {args.srt} "
@@ -285,7 +359,6 @@ def perintah_potong(args) -> int:
             path_srt = folder_tmp / "segmen.srt"
             konten_srt = inti.kue_ke_srt(potong.kue_rapi(kue_geser))
             path_srt.write_text(konten_srt, encoding="utf-8")
-            berkas_srt_samping.write_text(konten_srt, encoding="utf-8")
         else:
             print(
                 "Tidak ada ucapan terdeteksi pada segmen; "
@@ -295,7 +368,7 @@ def perintah_potong(args) -> int:
         perintah = potong.bangun_perintah_ffmpeg(
             berkas, mulai, sampai, path_srt, keluaran
         )
-        proc = subprocess.run(perintah, check=False, capture_output=True, text=True)
+        proc = potong.jalankan_ffmpeg(perintah)
         if proc.returncode != 0 or not keluaran.exists():
             baris = [b for b in proc.stderr.splitlines() if b.strip()]
             rincian = baris[-1] if baris else "tidak ada rincian dari ffmpeg"
@@ -304,15 +377,21 @@ def perintah_potong(args) -> int:
                 kode_keluar=1,
                 kategori="ffmpeg",
             )
+        if kue_geser:
+            # SRT samping ditulis sesudah klip terbukti jadi (U14).
+            _tulis_teks_aman(berkas_srt_samping, konten_srt)
 
-    proc = subprocess.run(
-        potong.bangun_perintah_ffprobe(keluaran),
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode == 0:
-        ringkas = potong.ringkasan_probe(json.loads(proc.stdout))
+    try:
+        proc = potong.jalankan_ffmpeg(
+            potong.bangun_perintah_ffprobe(keluaran),
+            timeout=potong.TIMEOUT_FFPROBE_DETIK,
+        )
+        data_probe = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (KesalahanUnduh, json.JSONDecodeError):
+        data_probe = None
+        proc = None
+    if isinstance(data_probe, dict):
+        ringkas = potong.ringkasan_probe(data_probe)
         durasi = ringkas["durasi_detik"]
         ukuran = ringkas["ukuran_byte"]
         print(f"Klip jadi   : {keluaran}")
@@ -359,6 +438,12 @@ def buat_parser() -> argparse.ArgumentParser:
         help="tinggi video maksimal dalam piksel (bawaan: 720)",
     )
     p_ambil.add_argument(
+        "--maks-ukuran",
+        type=int,
+        default=inti.MAKS_UKURAN_MB_BAWAAN,
+        help="batas ukuran unduhan dalam MB (bawaan: 2048; 0 = tanpa batas)",
+    )
+    p_ambil.add_argument(
         "--keluaran",
         default=".",
         help="folder dasar hasil unduhan (bawaan: folder ini)",
@@ -392,6 +477,11 @@ def buat_parser() -> argparse.ArgumentParser:
         "--keluaran",
         default=None,
         help="berkas mp4 hasil (bawaan: <nama>-klip.mp4 di sebelah berkas sumber)",
+    )
+    p_potong.add_argument(
+        "--timpa",
+        action="store_true",
+        help="boleh menimpa berkas keluaran/SRT samping yang sudah ada",
     )
     p_potong.add_argument(
         "--srt",
