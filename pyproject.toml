@@ -9,7 +9,7 @@ description = "Pengunduh video untuk agen AI — ambil video + transkrip bersih,
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
-authors = [{ name = "0xSumberRezeki" }]
+authors = [{ name = "I Wayan Desky Arianata" }]
 dependencies = [
     "yt-dlp>=2026.11.23",
 ]
