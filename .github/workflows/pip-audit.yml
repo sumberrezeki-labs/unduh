@@ -14,61 +14,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # Action dipin ke commit SHA (tag resmi v4/v5, diverifikasi 16 Des 2026)
-      # agar tag yang dipindahkan tidak mengubah kode yang berjalan.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Action dipin ke commit SHA tag resmi (diverifikasi git ls-remote
+      # 16 Des 2026) agar tag yang dipindahkan tidak mengubah kode.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      # Hanya membaca daftar dependensi dari pyproject.toml (parse TOML,
-      # tanpa memasang/menjalankan kode repo), memvalidasinya, lalu
-      # memeriksa kerentanannya. String dependensi yang mencurigakan
-      # (injeksi baris, opsi pip, direct reference/URL) menggagalkan job.
+      # Validasi whitelist: parse TOML + packaging.Requirement, tolak
+      # direct reference/self-reference/injeksi. Tidak memasang kode repo.
       - name: Ekstrak dan validasi dependensi dari pyproject.toml
+        run: python .github/scripts/ekstrak_dependensi.py
+      # pip-audit + uv dipasang dari lockfile ber-hash (termasuk transitif).
+      - name: Pasang pip-audit dan uv (lockfile ber-hash)
+        run: pip install --require-hashes -r .github/pip-audit.lock -r .github/uv.lock
+      # Lockfile harus sinkron dengan pyproject: compile ulang memakai
+      # pin yang ada, lalu diff (baris komentar header diabaikan).
+      - name: Cek sinkron requirements.lock dengan pyproject.toml
         run: |
-          python - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          if not os.path.exists("pyproject.toml"):
-              print("::error::pyproject.toml tidak ditemukan; "
-                    "workflow pip-audit membutuhkan berkas ini.")
-              sys.exit(1)
-          with open("pyproject.toml", "rb") as f:
-              data = tomllib.load(f)
-          project = data.get("project", {})
-          deps = list(project.get("dependencies", []))
-          for extra in project.get("optional-dependencies", {}).values():
-              deps.extend(extra)
-
-          TERLARANG = (" @ ", "file:", "git+", "http://", "https://")
-          for dep in deps:
-              alasan = None
-              if not isinstance(dep, str) or not dep.strip():
-                  alasan = "bukan string dependensi yang valid"
-              elif "\n" in dep or "\r" in dep:
-                  alasan = "mengandung newline (injeksi baris requirements)"
-              elif dep.strip().startswith("-"):
-                  alasan = "diawali '-' (opsi pip, bukan nama paket)"
-              elif any(t in dep for t in TERLARANG):
-                  alasan = "direct reference/URL tidak diizinkan"
-              if alasan:
-                  print(f"::error::Dependensi ditolak: {dep!r} — {alasan}.")
-                  sys.exit(1)
-
-          with open("requirements-audit.txt", "w") as f:
-              f.write("\n".join(deps) + ("\n" if deps else ""))
-          print(f"{len(deps)} dependensi diaudit:", deps)
-          PY
-      - name: Pasang pip-audit (versi terpin)
-        run: pip install pip-audit==2.10.1
-      - name: Audit kerentanan dependensi
+          cp requirements.lock /tmp/cek.lock
+          uv pip compile requirements-audit.txt --universal \
+            --generate-hashes -o /tmp/cek.lock
+          if ! diff -I '^#' requirements.lock /tmp/cek.lock; then
+            echo "::error::requirements.lock tidak sinkron dengan" \
+              "pyproject.toml; buat ulang: uv pip compile" \
+              "requirements-audit.txt --universal --generate-hashes" \
+              "-o requirements.lock"
+            exit 1
+          fi
+      # Audit tanpa instalasi: --disable-pip membaca lockfile saja.
+      - name: Audit kerentanan dependensi (tanpa instalasi)
         run: |
-          if [ -s requirements-audit.txt ]; then
-            pip-audit --strict -r requirements-audit.txt
+          if grep -qv '^#' requirements.lock; then
+            pip-audit --strict --disable-pip --require-hashes \
+              -r requirements.lock
           else
             echo "Tidak ada dependensi eksternal; bersih."
           fi
