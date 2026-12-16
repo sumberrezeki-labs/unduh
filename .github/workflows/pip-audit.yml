@@ -28,27 +28,35 @@ jobs:
         run: python .github/scripts/ekstrak_dependensi.py
       # pip-audit + uv dipasang dari lockfile ber-hash (termasuk transitif).
       - name: Pasang pip-audit dan uv (lockfile ber-hash)
-        run: pip install --require-hashes -r .github/pip-audit.lock -r .github/uv.lock
+        run: |
+          pip install --require-hashes --only-binary :all: \
+            -r .github/pip-audit.lock -r .github/uv.lock
       # Lockfile harus sinkron dengan pyproject: compile ulang memakai
       # pin yang ada, lalu diff (baris komentar header diabaikan).
       - name: Cek sinkron requirements.lock dengan pyproject.toml
         run: |
           cp requirements.lock /tmp/cek.lock
           uv pip compile requirements-audit.txt --universal \
-            --generate-hashes -o /tmp/cek.lock
+            --generate-hashes --no-build --no-config \
+            --index-url https://pypi.org/simple -o /tmp/cek.lock
           if ! diff -I '^#' requirements.lock /tmp/cek.lock; then
             echo "::error::requirements.lock tidak sinkron dengan" \
               "pyproject.toml; buat ulang: uv pip compile" \
               "requirements-audit.txt --universal --generate-hashes" \
-              "-o requirements.lock"
+              "--no-build --no-config -o requirements.lock"
             exit 1
           fi
       # Audit tanpa instalasi: --disable-pip membaca lockfile saja.
       - name: Audit kerentanan dependensi (tanpa instalasi)
         run: |
-          if grep -qv '^#' requirements.lock; then
+          if grep -qE '^[A-Za-z0-9]' requirements.lock; then
+            # Lucuti penanda lingkungan: pip-audit melewati baris
+            # ber-penanda non-Linux (terbukti uji 17 Des 2026), jadi
+            # audit salinan tanpa penanda agar semua pin teraudit.
+            sed -E 's/ ; [^\\]*(\\?)$/ \1/' requirements.lock \
+              > /tmp/audit.lock
             pip-audit --strict --disable-pip --require-hashes \
-              -r requirements.lock
+              -r /tmp/audit.lock
           else
             echo "Tidak ada dependensi eksternal; bersih."
           fi
