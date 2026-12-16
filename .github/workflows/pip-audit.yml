@@ -1,0 +1,45 @@
+name: pip-audit
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Hanya membaca daftar dependensi dari pyproject.toml (tanpa
+      # memasang/menjalankan kode repo), lalu memeriksa kerentanannya.
+      - name: Ekstrak dependensi dari pyproject.toml
+        run: |
+          python - <<'PY'
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              data = tomllib.load(f)
+          project = data.get("project", {})
+          deps = list(project.get("dependencies", []))
+          for extra in project.get("optional-dependencies", {}).values():
+              deps.extend(extra)
+          with open("requirements-audit.txt", "w") as f:
+              f.write("\n".join(deps) + ("\n" if deps else ""))
+          print(f"{len(deps)} dependensi diaudit:", deps)
+          PY
+      - name: Pasang pip-audit
+        run: pip install pip-audit
+      - name: Audit kerentanan dependensi
+        run: |
+          if [ -s requirements-audit.txt ]; then
+            pip-audit -r requirements-audit.txt
+          else
+            echo "Tidak ada dependensi eksternal; bersih."
+          fi
