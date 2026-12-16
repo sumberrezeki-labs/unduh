@@ -12,34 +12,63 @@ permissions:
 jobs:
   pip-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # Action dipin ke commit SHA (tag resmi v4/v5, diverifikasi 16 Des 2026)
+      # agar tag yang dipindahkan tidak mengubah kode yang berjalan.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      # Hanya membaca daftar dependensi dari pyproject.toml (tanpa
-      # memasang/menjalankan kode repo), lalu memeriksa kerentanannya.
-      - name: Ekstrak dependensi dari pyproject.toml
+      # Hanya membaca daftar dependensi dari pyproject.toml (parse TOML,
+      # tanpa memasang/menjalankan kode repo), memvalidasinya, lalu
+      # memeriksa kerentanannya. String dependensi yang mencurigakan
+      # (injeksi baris, opsi pip, direct reference/URL) menggagalkan job.
+      - name: Ekstrak dan validasi dependensi dari pyproject.toml
         run: |
           python - <<'PY'
+          import os
+          import sys
           import tomllib
 
+          if not os.path.exists("pyproject.toml"):
+              print("::error::pyproject.toml tidak ditemukan; "
+                    "workflow pip-audit membutuhkan berkas ini.")
+              sys.exit(1)
           with open("pyproject.toml", "rb") as f:
               data = tomllib.load(f)
           project = data.get("project", {})
           deps = list(project.get("dependencies", []))
           for extra in project.get("optional-dependencies", {}).values():
               deps.extend(extra)
+
+          TERLARANG = (" @ ", "file:", "git+", "http://", "https://")
+          for dep in deps:
+              alasan = None
+              if not isinstance(dep, str) or not dep.strip():
+                  alasan = "bukan string dependensi yang valid"
+              elif "\n" in dep or "\r" in dep:
+                  alasan = "mengandung newline (injeksi baris requirements)"
+              elif dep.strip().startswith("-"):
+                  alasan = "diawali '-' (opsi pip, bukan nama paket)"
+              elif any(t in dep for t in TERLARANG):
+                  alasan = "direct reference/URL tidak diizinkan"
+              if alasan:
+                  print(f"::error::Dependensi ditolak: {dep!r} — {alasan}.")
+                  sys.exit(1)
+
           with open("requirements-audit.txt", "w") as f:
               f.write("\n".join(deps) + ("\n" if deps else ""))
           print(f"{len(deps)} dependensi diaudit:", deps)
           PY
-      - name: Pasang pip-audit
-        run: pip install pip-audit
+      - name: Pasang pip-audit (versi terpin)
+        run: pip install pip-audit==2.10.1
       - name: Audit kerentanan dependensi
         run: |
           if [ -s requirements-audit.txt ]; then
-            pip-audit -r requirements-audit.txt
+            pip-audit --strict -r requirements-audit.txt
           else
             echo "Tidak ada dependensi eksternal; bersih."
           fi
